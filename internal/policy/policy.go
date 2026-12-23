@@ -19,6 +19,7 @@ type GPU struct {
 	ID                   string
 	Free                 Demand
 	Total, Grain, Groups int64
+	UsedGroups           int64 // Complete groups already reserved on this snapshot.
 }
 type Node struct {
 	Name string
@@ -44,6 +45,39 @@ func (g GPU) Aligned(p int64) int64 {
 		return 0
 	}
 	return n * g.Grain
+}
+
+// Check both DRA percentage points and complete groups reported by CUDA.
+// Full-device requests use the unsplit device, including any remainder.
+func (g GPU) fitsSM(p int64) bool {
+	if p > g.Free[SM] {
+		return false
+	}
+	n := g.Aligned(p)
+	if n == 0 {
+		return false
+	}
+	if p == 100 {
+		return g.UsedGroups == 0
+	}
+	return n/g.Grain <= g.Groups-g.UsedGroups
+}
+
+// Reserve applies to both the live snapshot and hypothetical copies.
+// Inconsistent inventory or allocations must not expose extra capacity.
+func (g *GPU) Reserve(sm, mem int64) {
+	if !g.fitsSM(sm) || mem <= 0 || mem > g.Free[VRAM] {
+		g.Free = Demand{}
+		g.UsedGroups = g.Groups
+		return
+	}
+	if sm == 100 {
+		g.UsedGroups = g.Groups
+	} else {
+		g.UsedGroups += g.Aligned(sm) / g.Grain
+	}
+	g.Free[SM] -= sm
+	g.Free[VRAM] -= mem
 }
 
 type Hist map[int64]float64
@@ -85,12 +119,17 @@ func Distribution(samples [][]int64) (Model, error) {
 func (m Model) Frag(n *Node, gpu string, d Demand) float64 {
 	best := 0.0
 	for _, g := range n.GPUs {
-		f := g.Free
 		if g.ID == gpu {
-			f[SM] -= d[SM]
-			f[VRAM] -= d[VRAM]
+			g.Reserve(d[SM], d[VRAM])
 		}
-		best = max(best, m[SM].CDF(f[SM])*m[VRAM].CDF(f[VRAM]))
+		// Below-grain demand is infeasible even if it fits the raw percentage.
+		var smSuccess float64
+		for pct, weight := range m[SM] {
+			if g.fitsSM(pct) {
+				smSuccess += weight
+			}
+		}
+		best = max(best, min(1, smSuccess)*m[VRAM].CDF(g.Free[VRAM]))
 	}
 	return 1 - best*m[CPU].CDF(n.Free[CPU]-d[CPU])*m[RAM].CDF(n.Free[RAM]-d[RAM])
 }
@@ -104,13 +143,12 @@ func (m Model) Pick(nodes []*Node, v Demand) (Choice, bool) {
 		}
 		before := m.Frag(n, "", Demand{})
 		for _, g := range n.GPUs {
-			actual := g.Aligned(v[SM])
-			if actual == 0 || g.Free[SM] < v[SM] || g.Free[VRAM] < v[VRAM] {
+			if !g.fitsSM(v[SM]) || g.Free[VRAM] < v[VRAM] {
 				continue
 			}
 			delta := m.Frag(n, g.ID, v) - before
 			if delta < best.Delta-1e-12 || (math.Abs(delta-best.Delta) <= 1e-12 && (n.Name < best.Node || n.Name == best.Node && g.ID < best.GPU)) {
-				best = Choice{n.Name, g.ID, delta, actual}
+				best = Choice{n.Name, g.ID, delta, g.Aligned(v[SM])}
 			}
 		}
 	}

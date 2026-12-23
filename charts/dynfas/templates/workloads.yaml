@@ -60,6 +60,8 @@ spec:
             capabilities: {drop: ["ALL"]}
           env:
             - {name: ROLE, value: node}
+            - name: HAMI_GREEN_DEFAULT_STREAM
+              value: {{ ternary "1" "0" .Values.greenDefaultStream | quote }}
             - name: KUBELET_ROOT
               value: {{ .Values.kubeletRoot | quote }}
             - name: NODE_NAME

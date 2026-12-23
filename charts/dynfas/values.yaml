@@ -1,8 +1,10 @@
 # Build and publish your own image before installing.
-image: dynfas:0.1.0
+image: dynfas:0.1.1
 imagePullPolicy: IfNotPresent
 kubeletRoot: /var/lib/kubelet
 tolerations: []
+# Enable the experimental CUDA default-stream event bridge in the node driver.
+greenDefaultStream: false
 # Algorithm 1 initial empirical D: [CPU millicores, RAM bytes, SM percent, VRAM MiB].
 # Replace example rows with real observations. Repeated rows increase weight.
 demandProfile:

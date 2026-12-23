@@ -49,6 +49,7 @@ func (c Card) device() r.Device {
 
 type NodeDriver struct {
 	node, dir string
+	bridge    bool
 	cards     map[string]Card
 	cancel    context.CancelFunc
 }
@@ -66,7 +67,7 @@ func runNode(ctx context.Context, k kubernetes.Interface) error {
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	n := &NodeDriver{node: node, dir: "/var/run/cdi", cards: map[string]Card{}, cancel: cancel}
+	n := &NodeDriver{node: node, bridge: os.Getenv("HAMI_GREEN_DEFAULT_STREAM") == "1", dir: "/var/run/cdi", cards: map[string]Card{}, cancel: cancel}
 	var cards []Card
 	b, e := os.ReadFile(root + "/inventory.json")
 	if e != nil {
@@ -113,6 +114,9 @@ func runNode(ctx context.Context, k kubernetes.Interface) error {
 }
 
 var gpuID = regexp.MustCompile("^GPU-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+// Matches the allocation ID accepted by green_member_open in Core.
+var shareRE = regexp.MustCompile("^[A-Za-z0-9_.-]{1,128}$")
 var uidRE = regexp.MustCompile("^[a-z0-9-]{1,64}$")
 
 func amount(m map[r.QualifiedName]resource.Quantity, key r.QualifiedName) int64 {
@@ -134,7 +138,8 @@ func (n *NodeDriver) prepare(c *r.ResourceClaim) (kp.Device, error) {
 	a := c.Status.Allocation.Devices.Results[0]
 	card, ok := n.cards[a.Device]
 	sm, mem := amount(a.ConsumedCapacity, smKey), amount(a.ConsumedCapacity, memKey)
-	if !ok || a.Driver != driver || a.Pool != n.node || a.ShareID == nil || *a.ShareID == "" || card.gpu().Aligned(sm) == 0 || mem == 0 || mem > card.MemoryMiB {
+	aligned := card.gpu().Aligned(sm)
+	if !ok || a.Driver != driver || a.Pool != n.node || a.ShareID == nil || !shareRE.MatchString(string(*a.ShareID)) || aligned == 0 || mem == 0 || mem > card.MemoryMiB {
 		return empty, fmt.Errorf("invalid allocation for %s: check DRAConsumableCapacity, node and grain", c.Name)
 	}
 	if len(c.Spec.Devices.Requests) != 1 {
@@ -144,10 +149,23 @@ func (n *NodeDriver) prepare(c *r.ResourceClaim) (kp.Device, error) {
 	if req.Exactly == nil || req.Name != a.Request || req.Exactly.Capacity == nil || amount(req.Exactly.Capacity.Requests, smKey) != sm || amount(req.Exactly.Capacity.Requests, memKey) != mem {
 		return empty, errors.New("explicit request and consumed capacity mismatch")
 	}
+	if planned, ok := c.Annotations[expectedSM]; ok && planned != fmt.Sprint(aligned) {
+		return empty, fmt.Errorf("claim %s expects %s SMs, node inventory gives %d", c.Name, planned, aligned)
+	}
 	id := string(c.UID)
+	share := string(*a.ShareID)
+	bridge := "0"
+	if n.bridge {
+		bridge = "1"
+	}
 	// Use a container-private cache. Only the inode of the per-GPU ledger is shared.
 	edits := map[string]any{
-		"env": []string{"HAMI_SM_BACKEND=green", fmt.Sprintf("CUDA_DEVICE_SM_LIMIT=%d", sm), fmt.Sprintf("CUDA_DEVICE_SM_LIMIT_0=%d", sm),
+		"env": []string{
+			"HAMI_SM_BACKEND=green",
+			"HAMI_GREEN_ALLOCATION_ID=" + share,
+			fmt.Sprintf("HAMI_GREEN_EXPECTED_SMS=%d", aligned),
+			"HAMI_GREEN_DEFAULT_STREAM=" + bridge,
+			fmt.Sprintf("CUDA_DEVICE_SM_LIMIT=%d", sm), fmt.Sprintf("CUDA_DEVICE_SM_LIMIT_0=%d", sm),
 			fmt.Sprintf("CUDA_DEVICE_MEMORY_LIMIT=%dm", mem), fmt.Sprintf("CUDA_DEVICE_MEMORY_LIMIT_0=%dm", mem),
 			"LD_PRELOAD=/opt/dynfas/libvgpu.so", "HAMI_GREEN_LEDGER_DIR=/run/dynfas/ledger",
 			"CUDA_DEVICE_MEMORY_SHARED_CACHE=/tmp/dynfas-" + id + ".cache", "DYNFAS_CLAIM_UID=" + id, "DYNFAS_GPU_UUID=" + card.UUID},
@@ -176,7 +194,7 @@ func (n *NodeDriver) prepare(c *r.ResourceClaim) (kp.Device, error) {
 	if e = os.Rename(f.Name(), n.file(c.UID)); e != nil {
 		return empty, e
 	}
-	log.Printf("prepared claim=%s uid=%s gpu=%s sm=%d%% aligned=%d memoryMiB=%d", c.Name, id, card.UUID, sm, card.gpu().Aligned(sm), mem)
+	log.Printf("prepared claim=%s uid=%s share=%s gpu=%s sm=%d%% aligned=%d memoryMiB=%d", c.Name, id, share, card.UUID, sm, aligned, mem)
 	return kp.Device{Requests: []string{a.Request}, PoolName: a.Pool, DeviceName: a.Device, ShareID: a.ShareID,
 		CDIDeviceIDs: []string{"nvidia.com/gpu=" + card.UUID, driver + "/share=" + id}}, nil
 }

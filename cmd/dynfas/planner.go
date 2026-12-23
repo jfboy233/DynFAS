@@ -25,6 +25,7 @@ import (
 const gate = driver + "/plan"
 const class = "dynfas-gpu"
 const target = driver + "/target"
+const expectedSM = driver + "/expected-sms"
 
 type planner struct {
 	namespace string
@@ -70,6 +71,9 @@ func makeClaim(p *v.Pod, choice policy.Choice, d policy.Demand) *r.ResourceClaim
 	c := &r.ResourceClaim{ObjectMeta: meta.ObjectMeta{Name: "dynfas-" + p.Name, Namespace: p.Namespace,
 		Annotations:     map[string]string{target: choice.GPU, driver + "/node": choice.Node},
 		OwnerReferences: []meta.OwnerReference{{APIVersion: "v1", Kind: "Pod", Name: p.Name, UID: p.UID, Controller: ptr.To(true)}}}}
+	if choice.ActualSM > 0 {
+		c.Annotations[expectedSM] = strconv.FormatInt(choice.ActualSM, 10)
+	}
 	c.Spec.Devices.Requests = []r.DeviceRequest{{Name: "gpu", Exactly: exact}}
 	return c
 }
@@ -81,6 +85,22 @@ func pending(c *r.ResourceClaim) (string, int64, int64) {
 	m := reqs[0].Exactly.Capacity.Requests
 	return c.Annotations[target], amount(m, smKey), amount(m, memKey)
 }
+
+// A pre-allocation reservation exists only while its live owner is waiting
+// for this exact claim. The Pod may already have passed the scheduling gate.
+func waitingOwner(c *r.ResourceClaim, owners map[types.UID]*v.Pod) *v.Pod {
+	o := meta.GetControllerOf(c)
+	if o == nil || o.APIVersion != "v1" || o.Kind != "Pod" || c.DeletionTimestamp != nil {
+		return nil
+	}
+	p := owners[o.UID]
+	if p == nil || p.Namespace != c.Namespace || p.Name != o.Name || p.DeletionTimestamp != nil || p.Spec.NodeName != "" ||
+		c.Name != "dynfas-"+p.Name || len(p.Spec.ResourceClaims) != 1 || ptr.Deref(p.Spec.ResourceClaims[0].ResourceClaimName, "") != c.Name {
+		return nil
+	}
+	return p
+}
+
 func ungate(ctx context.Context, k kubernetes.Interface, p *v.Pod) error {
 	// Check resourceVersion so a deleted and recreated Pod cannot inherit this decision.
 	b, _ := json.Marshal([]map[string]string{{"op": "test", "path": "/metadata/resourceVersion", "value": p.ResourceVersion}, {"op": "remove", "path": "/spec/schedulingGates/0"}})
@@ -129,12 +149,7 @@ func (s *view) use(id string, sm, mem int64) {
 		for i := range n.GPUs {
 			g := &n.GPUs[i]
 			if g.ID == id {
-				if sm <= 0 || mem <= 0 {
-					g.Free = policy.Demand{}
-					return
-				}
-				g.Free[2] -= sm
-				g.Free[3] -= mem
+				g.Reserve(sm, mem)
 				return
 			}
 		}
@@ -235,21 +250,29 @@ func (pl *planner) cycle(ctx context.Context, k kubernetes.Interface) error {
 		if c.Namespace == pl.namespace {
 			existing[c.Name] = c
 		}
-		id, sm, mem := pending(c)
+		// A live DRA allocation stays authoritative even after Pod termination.
 		if a := c.Status.Allocation; a != nil {
 			for _, d := range a.Devices.Results {
 				if d.Driver == driver {
 					s.use(d.Device, amount(d.ConsumedCapacity, smKey), amount(d.ConsumedCapacity, memKey))
 				}
 			}
-		} else if id != "" {
+		}
+		if c.Namespace != pl.namespace {
+			continue
+		}
+		p := waitingOwner(c, owners)
+		if p == nil {
+			continue
+		}
+		id, sm, mem := pending(c)
+		if id == "" {
+			continue
+		}
+		if c.Status.Allocation == nil {
 			s.use(id, sm, mem)
 		}
-		if o := meta.GetControllerOf(c); o != nil && id != "" {
-			if p := owners[o.UID]; p != nil && p.Spec.NodeName == "" {
-				s.host(c.Annotations[driver+"/node"], cpuMem(p))
-			}
-		}
+		s.host(c.Annotations[driver+"/node"], cpuMem(p))
 	}
 	sort.Slice(queue, func(i, j int) bool {
 		a, b := queue[i], queue[j]

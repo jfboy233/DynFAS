@@ -1,6 +1,6 @@
 # DynFAS · Kubernetes DRA + CUDA Green Context
 
-本版实现论文算法 1（Allocation Policy）和双窗口拟合、漂移检测，用于可信 Linux 实验集群的 GPU 共享原型。一个 Pod 申请一张卡上的 SM 百分比和显存 MiB。DynFAS 按碎片概率选择节点和 GPU，kube-scheduler 通过同一份 ResourceClaim 分配两个维度，kubelet 调用节点驱动，通过 CDI 注入 [HAMi-core-greencontext](https://github.com/jfboy233/HAMi-core-greencontext/tree/83c4d867f029f9b3b983cefc95047a0083533296) 的 libvgpu.so。
+本版实现论文算法 1（Allocation Policy）和双窗口拟合、漂移检测，用于可信 Linux 实验集群的 GPU 共享原型。一个 Pod 申请一张卡上的 SM 百分比和显存 MiB。DynFAS 按碎片概率选择节点和 GPU，kube-scheduler 通过同一份 ResourceClaim 分配两个维度，kubelet 调用节点驱动，通过 CDI 注入 [HAMi-core-greencontext](https://github.com/jfboy233/HAMi-core-greencontext/tree/265ce802a7e8251597024a2c5a429586095b3022) 的 libvgpu.so。
 
 ```text
 带 schedulingGate 的 Pod
@@ -25,10 +25,11 @@
 
 ## 2. 准备节点和镜像
 
-以下命令从 DynFAS 仓库根目录执行。CORE 指向另一个仓库的 Linux 工作树。节点脚本仅在已排空的目标节点执行，安装一次后无需在应用镜像中打包 libvgpu.so。
+以下命令从 DynFAS 仓库根目录执行。使用仓库固定的 Core 子模块版本。节点脚本仅在已排空的目标节点执行，安装一次后无需在应用镜像中打包 libvgpu.so。
 
 ```bash
-export CORE=/path/to/HAMi-core-greencontext
+git submodule update --init HAMi-core-greencontext
+export CORE="$PWD/HAMi-core-greencontext"
 export CUDA_HOME=/usr/local/cuda
 (cd "$CORE" && sh build.sh)
 # 单独链接探针，避免引入不需要的测试依赖
@@ -44,13 +45,13 @@ cat /var/lib/dynfas/inventory.json
 ```bash
 export REGISTRY=registry.example.com/my-lab
 export NODE=gpu-worker-1
-docker build -t "$REGISTRY/dynfas:0.1.0" .
-docker build -f examples/Dockerfile -t "$REGISTRY/dynfas-probe:0.1.0" "$CORE"
-docker push "$REGISTRY/dynfas:0.1.0"
-docker push "$REGISTRY/dynfas-probe:0.1.0"
+docker build -t "$REGISTRY/dynfas:0.1.1" .
+docker build -f examples/Dockerfile -t "$REGISTRY/dynfas-probe:0.1.1" "$CORE"
+docker push "$REGISTRY/dynfas:0.1.1"
+docker push "$REGISTRY/dynfas-probe:0.1.1"
 kubectl label node "$NODE" gpu.dynfas.io/enabled=true --overwrite
 helm upgrade --install dynfas charts/dynfas -n dynfas --create-namespace \
-  --set-string image="$REGISTRY/dynfas:0.1.0"
+  --set-string image="$REGISTRY/dynfas:0.1.1"
 kubectl -n dynfas rollout status ds/dynfas-node
 kubectl -n dynfas rollout status deploy/dynfas-planner
 kubectl get deviceclass dynfas-gpu
@@ -58,6 +59,12 @@ kubectl get resourceslices -o yaml
 ```
 
 镜像由使用者构建。自定义 kubelet 路径用 --set kubeletRoot=/实际路径，带污点的节点配置 values.yaml 中的 tolerations。确认 Slice 的 spec.driver 是 gpu.dynfas.io，nodeName 与节点一致，设备有 allowMultipleAllocations 和两项 capacity。
+
+### 升级与默认流
+
+0.1.1 需要重新构建驱动和探针镜像，并在每台实验节点更新实际挂载的 libvgpu.so。Helm 不会更新宿主机动态库。先排空旧版工作负载并确认已释放锁，备份并移走旧库，再运行上面的准备脚本。脚本遇到内容不同的已安装库会拒绝覆盖。保留原 ledger 目录和文件，避免运行时混用新旧版本。重建测试 Pod，让 kubelet 重新执行 Prepare。
+
+默认使用显式非阻塞流。给安装命令加 `--set greenDefaultStream=true` 可以测试实验性的默认流桥接。驱动向新准备的容器传入 `HAMI_GREEN_DEFAULT_STREAM=1`。桥接仅覆盖已拦截的 Kernel 提交，会增加事件和流操作开销。跨线程提交顺序、CUDA Graph 和框架兼容性需要独立验证。
 
 ## 3. 运行两个 Pod
 
@@ -72,7 +79,7 @@ kubectl -n dynfas logs ds/dynfas-node
 
 两份请求分别为 30% 和 50%，各 2048 MiB。新任务复制示例时保持 claim 名为 dynfas-加 Pod 名，容器也要引用它。用 gpu.dynfas.io/sm 和 gpu.dynfas.io/memory-mib 两个注解，无需手填 LD_PRELOAD 或 schedulerName。保留 schedulingGates 中的 gpu.dynfas.io/plan。DynFAS 直接按真实请求模拟放置。
 
-两份探针从启动起等待约 60 秒。首次拉镜像过慢时先预热，确保两个 READY 时间重叠。在等待期间到 GPU 宿主机运行以下命令，确认两个不同 Claim UID 同时持锁。
+probe-a 的两个进程共享一份 30% 配额，probe-b 的单进程申请 50%。每个进程有约 60 秒的等待时间。首次拉镜像过慢时先预热。三个 READY 都出现时，在 GPU 宿主机运行以下命令，确认三个进程同时持锁。两个 A 进程的 claim、share 和 smids 应相同，B 的 share 应不同，SM 集合应无交集。观察时应排除 admitting 为 true 的暂态记录。
 
 ```bash
 sudo python3 tools/ledger.py
@@ -86,7 +93,7 @@ kubectl -n dynfas logs probe-b > b.log
 python3 examples/check.py /var/lib/dynfas/inventory.json a.log b.log
 ```
 
-例如 132 SM、粒度 8 时应看到 32 和 64 个 SM，交集为空。只比较日志无法证明并发时段或硬件级排他性。多卡测试时算法可能选择不同卡。
+例如 132 SM、粒度 8 时，两个 A 进程都应看到同一组 32 个 SM，B 应看到另外 64 个 SM。只比较日志无法证明并发时段或硬件级排他性。多卡测试时算法可能选择不同卡。
 
 ## 4. 故障定位与清理
 
@@ -114,6 +121,7 @@ Slice 由节点驱动动态发布，卸载 Helm 后如有遗留，确认无活�
 ```bash
 go test -count=1 ./...
 go vet ./...
+python3 -B -m unittest tools.test_ledger examples.test_check
 CGO_ENABLED=0 GOOS=linux go build -o dynfas ./cmd/dynfas
 helm lint charts/dynfas --kube-version 1.36.1
 helm template dynfas charts/dynfas --kube-version 1.36.1 -n dynfas

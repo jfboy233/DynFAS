@@ -14,8 +14,10 @@ spec:
       resourceClaimName: dynfas-probe-a
   containers:
     - name: probe
-      image: dynfas-probe:0.1.0
+      image: dynfas-probe:0.1.1
       imagePullPolicy: IfNotPresent
+      env:
+        - {name: PROBE_WORKERS, value: "2"}
       resources:
         requests: {cpu: 100m, memory: 128Mi}
         claims:
@@ -37,7 +39,7 @@ spec:
       resourceClaimName: dynfas-probe-b
   containers:
     - name: probe
-      image: dynfas-probe:0.1.0
+      image: dynfas-probe:0.1.1
       imagePullPolicy: IfNotPresent
       resources:
         requests: {cpu: 100m, memory: 128Mi}

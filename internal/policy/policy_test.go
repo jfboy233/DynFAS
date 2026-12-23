@@ -5,7 +5,9 @@ import (
 	"testing"
 )
 
-func card(id string, sm, mem int64) GPU { return GPU{id, Demand{0, 0, sm, mem}, 132, 8, 16} }
+func card(id string, sm, mem int64) GPU {
+	return GPU{ID: id, Free: Demand{0, 0, sm, mem}, Total: 132, Grain: 8, Groups: 16}
+}
 func TestGrain(t *testing.T) {
 	g := card("", 100, 80)
 	for p, n := range map[int64]int64{0: 0, 5: 0, 30: 32, 50: 64, 100: 132, 101: 0} {
@@ -65,5 +67,44 @@ func TestDrift(t *testing.T) {
 	}
 	if _, e = NewHistory(m, 0, .8); e == nil {
 		t.Fatal("invalid window")
+	}
+}
+
+func TestFragMatchesSMFeasibility(t *testing.T) {
+	g := GPU{ID: "a", Total: 30, Grain: 8, Groups: 3, Free: Demand{0, 0, 100, 80}}
+	n := &Node{Name: "worker", GPUs: []GPU{g}}
+	for _, pct := range []int64{25, 26, 27, 30, 50, 80, 99, 100} {
+		d := Demand{0, 0, pct, 20}
+		m, _ := Distribution([][]int64{d[:]})
+		_, ok := m.Pick([]*Node{n}, d)
+		frag := m.Frag(n, "", Demand{})
+		if ok != (pct >= 27) || frag != 0 && ok || frag != 1 && !ok {
+			t.Fatalf("pct=%d ok=%v frag=%v", pct, ok, frag)
+		}
+	}
+	m, _ := Distribution([][]int64{{0, 0, 25, 20}, {0, 0, 30, 20}, {0, 0, 50, 20}, {0, 0, 100, 20}})
+	if got := m.Frag(n, "", Demand{}); got != .25 {
+		t.Fatal(got)
+	}
+	if got := m.Frag(n, "a", Demand{0, 0, 50, 20}); got != .5 {
+		t.Fatal(got)
+	}
+	if n.GPUs[0] != g {
+		t.Fatal("hypothetical allocation changed snapshot")
+	}
+}
+
+func TestCompleteGroupsLimit(t *testing.T) {
+	g := GPU{ID: "g", Total: 32, Grain: 8, Groups: 2, Free: Demand{0, 0, 100, 80}}
+	if !g.fitsSM(100) || g.Aligned(100) != 32 {
+		t.Fatal("full GPU should bypass split")
+	}
+	g.Reserve(25, 20)
+	if g.fitsSM(50) || !g.fitsSM(25) {
+		t.Fatal(g)
+	}
+	g.Reserve(25, 20)
+	if g.Free[SM] != 50 || g.fitsSM(25) {
+		t.Fatal(g)
 	}
 }

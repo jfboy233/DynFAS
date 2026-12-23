@@ -1,27 +1,33 @@
-"""Verify two logs from overlapping probes on one GPU. Pass host inventory JSON."""
+"""Compare workers inside a share and samples across distinct shares."""
 import json
 import re
 import sys
 from pathlib import Path
 
 
-def read(path):
+def read(path, workers):
     log = Path(path).read_text()
-    gpu = re.search(r"GPU=(GPU-[0-9a-f-]+)", log)
-    sample = re.search(r"^SMIDS=([0-9,]+)", log, re.M)
-    if not gpu or not sample or "READY" not in log:
-        sys.exit(f"{path}: no successful probe")
-    return gpu[1], set(map(int, sample[1].split(",")))
+    header = re.search(r"^GPU=(GPU-[0-9a-f-]+) CLAIM=(\S+) SHARE=(\S+) EXPECTED=(\d+)$", log, re.M)
+    samples = re.findall(r"^SMIDS=(\d+(?:,\d+)*)$", log, re.M)
+    if not header or len(samples) != workers or len(re.findall("^READY$", log, re.M)) != workers:
+        sys.exit(f"{path}: expected {workers} complete probes with CDI metadata")
+    sets = [set(map(int, s.split(","))) for s in samples]
+    if any(ids != sets[0] for ids in sets[1:]):
+        sys.exit(f"{path}: workers sharing a claim observed different SM IDs")
+    gpu, claim, share, expected = header.groups()
+    if int(expected) != len(sets[0]):
+        sys.exit(f"{path}: sample count differs from HAMI_GREEN_EXPECTED_SMS")
+    return gpu, claim, share, sets[0]
 
 
-def main():
-    if len(sys.argv) != 4:
-        sys.exit("check.py inventory.json a.log b.log")
-    cards = {c["UUID"]: c for c in json.loads(Path(sys.argv[1]).read_text())}
-    gpu, a = read(sys.argv[2])
-    other, b = read(sys.argv[3])
-    if gpu != other:
-        sys.exit("Different GPUs. Restrict the test to one GPU.")
+def check(inventory, log_a, log_b):
+    cards = {c["UUID"]: c for c in json.loads(Path(inventory).read_text())}
+    gpu, claim_a, share_a, a = read(log_a, 2)
+    other, claim_b, share_b, b = read(log_b, 1)
+    if gpu != other or gpu not in cards:
+        sys.exit("Both pods must use the same GPU from the inventory")
+    if claim_a == claim_b or share_a == share_b:
+        sys.exit("Expected distinct claims and share IDs")
     card = cards[gpu]
     grain = card["Grain"]
     for pct, ids in [(30, a), (50, b)]:
@@ -30,8 +36,10 @@ def main():
             sys.exit(f"{pct}%: expected {expected} SMs, observed {len(ids)}")
     if a & b:
         sys.exit(f"Overlapping SM IDs: {sorted(a & b)}")
-    print(f"{gpu}: {len(a)} + {len(b)} SMs, disjoint samples")
+    return f"{gpu}: workers agree on {len(a)} SMs, disjoint from {len(b)} SMs"
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) != 4:
+        sys.exit("check.py inventory.json a.log b.log")
+    print(check(*sys.argv[1:]))
