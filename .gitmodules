@@ -1,0 +1,3 @@
+[submodule "HAMi-core-greencontext"]
+	path = HAMi-core-greencontext
+	url = https://github.com/jfboy233/HAMi-core-greencontext.git
