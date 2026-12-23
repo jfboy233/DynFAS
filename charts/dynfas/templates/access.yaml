@@ -1,0 +1,75 @@
+apiVersion: resource.k8s.io/v1
+kind: DeviceClass
+metadata:
+  name: dynfas-gpu
+spec:
+  selectors:
+    - cel:
+        expression: "device.driver == 'gpu.dynfas.io'"
+{{- range $role := list "node" "planner" }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: dynfas-{{ $role }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: dynfas-{{ $role }}
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list"]
+  - apiGroups: ["resource.k8s.io"]
+    resources: ["resourceclaims"]
+    verbs: ["get", "list"]
+  - apiGroups: ["resource.k8s.io"]
+    resources: ["resourceslices"]
+    {{- if eq $role "node" }}
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+    {{- else }}
+    verbs: ["list"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list"]
+    {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: dynfas-{{ $role }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: dynfas-{{ $role }}
+subjects:
+  - kind: ServiceAccount
+    name: dynfas-{{ $role }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: dynfas-planner
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["patch"]
+  - apiGroups: ["resource.k8s.io"]
+    resources: ["resourceclaims"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: dynfas-planner
+subjects:
+  - kind: ServiceAccount
+    name: dynfas-planner
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: dynfas-planner

@@ -1,0 +1,5 @@
+.tools
+.git
+bin
+*.so
+*.tgz

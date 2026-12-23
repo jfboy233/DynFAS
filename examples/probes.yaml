@@ -1,0 +1,45 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: probe-a
+  annotations:
+    gpu.dynfas.io/sm: "30"
+    gpu.dynfas.io/memory-mib: "2048"
+spec:
+  restartPolicy: Never
+  schedulingGates:
+    - name: gpu.dynfas.io/plan
+  resourceClaims:
+    - name: gpu
+      resourceClaimName: dynfas-probe-a
+  containers:
+    - name: probe
+      image: dynfas-probe:0.1.0
+      imagePullPolicy: IfNotPresent
+      resources:
+        requests: {cpu: 100m, memory: 128Mi}
+        claims:
+          - name: gpu
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: probe-b
+  annotations:
+    gpu.dynfas.io/sm: "50"
+    gpu.dynfas.io/memory-mib: "2048"
+spec:
+  restartPolicy: Never
+  schedulingGates:
+    - name: gpu.dynfas.io/plan
+  resourceClaims:
+    - name: gpu
+      resourceClaimName: dynfas-probe-b
+  containers:
+    - name: probe
+      image: dynfas-probe:0.1.0
+      imagePullPolicy: IfNotPresent
+      resources:
+        requests: {cpu: 100m, memory: 128Mi}
+        claims:
+          - name: gpu

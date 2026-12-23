@@ -1,0 +1,13 @@
+# Build and publish your own image before installing.
+image: dynfas:0.1.0
+imagePullPolicy: IfNotPresent
+kubeletRoot: /var/lib/kubelet
+tolerations: []
+# Algorithm 1 initial empirical D: [CPU millicores, RAM bytes, SM percent, VRAM MiB].
+# Replace example rows with real observations. Repeated rows increase weight.
+demandProfile:
+  - [100, 134217728, 30, 2048]
+  - [500, 1073741824, 50, 4096]
+  - [2000, 4294967296, 75, 8192]
+shortWindow: 64
+driftThreshold: 0.8

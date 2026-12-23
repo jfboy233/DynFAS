@@ -1,0 +1,6 @@
+apiVersion: v2
+name: dynfas
+description: DynFAS scheduling controller and Green Context DRA driver
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.36.0-0"

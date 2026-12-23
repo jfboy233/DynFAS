@@ -1,0 +1,81 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dynfas-planner
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: dynfas-planner}
+  template:
+    metadata:
+      labels: {app: dynfas-planner}
+    spec:
+      serviceAccountName: dynfas-planner
+      containers:
+        - name: planner
+          image: {{ .Values.image | quote }}
+          imagePullPolicy: {{ .Values.imagePullPolicy }}
+          securityContext:
+            runAsUser: 65532
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          env:
+            - {name: ROLE, value: planner}
+            - name: DEMAND_PROFILE
+              value: {{ required "provide demandProfile for Algorithm 1" .Values.demandProfile | toJson | quote }}
+            - name: SHORT_WINDOW
+              value: {{ .Values.shortWindow | quote }}
+            - name: DRIFT_THRESHOLD
+              value: {{ .Values.driftThreshold | quote }}
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef: {fieldPath: metadata.namespace}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: dynfas-node
+spec:
+  selector:
+    matchLabels: {app: dynfas-node}
+  template:
+    metadata:
+      labels: {app: dynfas-node}
+    spec:
+      nodeSelector:
+        kubernetes.io/os: linux
+        gpu.dynfas.io/enabled: "true"
+      tolerations: {{ .Values.tolerations | toJson }}
+      serviceAccountName: dynfas-node
+      containers:
+        - name: driver
+          image: {{ .Values.image | quote }}
+          imagePullPolicy: {{ .Values.imagePullPolicy }}
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          env:
+            - {name: ROLE, value: node}
+            - name: KUBELET_ROOT
+              value: {{ .Values.kubeletRoot | quote }}
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef: {fieldPath: spec.nodeName}
+          volumeMounts:
+            - {name: registry, mountPath: {{ .Values.kubeletRoot }}/plugins_registry}
+            - {name: plugin, mountPath: {{ .Values.kubeletRoot }}/plugins/gpu.dynfas.io}
+            - {name: cdi, mountPath: /var/run/cdi}
+            - {name: runtime, mountPath: /var/lib/dynfas, readOnly: true}
+      volumes:
+        - name: registry
+          hostPath: {path: {{ .Values.kubeletRoot }}/plugins_registry, type: Directory}
+        - name: plugin
+          hostPath: {path: {{ .Values.kubeletRoot }}/plugins/gpu.dynfas.io, type: DirectoryOrCreate}
+        - name: cdi
+          hostPath: {path: /var/run/cdi, type: DirectoryOrCreate}
+        - name: runtime
+          hostPath: {path: /var/lib/dynfas, type: Directory}
